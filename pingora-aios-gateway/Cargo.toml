@@ -1,0 +1,24 @@
+[package]
+name = "pingora-aios-gateway"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Pingora request-management container for the AI OS OpenAI Responses API path"
+
+[features]
+default = []
+# The container builds with TLS. Keeping it off by default lets the config and
+# routing logic be tested on hosts without a native TLS toolchain.
+tls = ["pingora-core/rustls", "pingora-proxy/rustls"]
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+env_logger = "0.11"
+log = { workspace = true }
+pingora-core = { path = "../pingora-core", default-features = false }
+pingora-http = { path = "../pingora-http" }
+pingora-proxy = { path = "../pingora-proxy", default-features = false }
+
+[lints]
+workspace = true

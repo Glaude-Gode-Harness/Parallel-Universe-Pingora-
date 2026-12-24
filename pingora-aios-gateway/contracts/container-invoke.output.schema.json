@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "aios/contracts/container-invoke.output.schema.json",
+  "title": "container_invoke result",
+  "description": "Result of the thin structured container call. On success, output is the parsed model output already validated at the MCP boundary against the step's existing runbook_gates.outputSchema; the receipt references the existing receipt_reference / planning artifact path. Errors are typed and never include secrets, tokens, raw upstream bodies or stack traces.",
+  "oneOf": [{ "$ref": "#/$defs/success" }, { "$ref": "#/$defs/error" }],
+  "$defs": {
+    "success": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "callId", "runbookId", "stepKey", "outputSchema", "output", "receipt"],
+      "properties": {
+        "ok": { "const": true },
+        "callId": { "type": "string" },
+        "runbookId": { "type": "string" },
+        "stepKey": { "type": "string" },
+        "outputSchema": {
+          "type": "string",
+          "description": "Schema id taken from the step's existing runbook_gates.outputSchema, e.g. findings_verified@1 or research_findings@1."
+        },
+        "output": {
+          "type": "object",
+          "description": "Parsed model output validated against outputSchema at the MCP boundary. The MCP server does not record a gate verdict; the existing runbook step/gate and independent reviewer do."
+        },
+        "receipt": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["endpointKey", "transport", "status", "latencyMs", "at"],
+          "properties": {
+            "endpointKey": {
+              "type": "string",
+              "description": "runbook_endpoints.key resolved from the step, e.g. pingora."
+            },
+            "transport": { "const": "streamable-http" },
+            "status": { "type": "integer", "minimum": 200, "maximum": 299 },
+            "latencyMs": { "type": "integer", "minimum": 0 },
+            "at": { "type": "string", "format": "date-time" },
+            "receiptRef": {
+              "type": "string",
+              "description": "Subject reference to the existing receipt_reference / planning artifact row recorded by the existing receipt path. Not a new store."
+            }
+          }
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "callId", "error"],
+      "properties": {
+        "ok": { "const": false },
+        "callId": { "type": "string" },
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["code", "message"],
+          "properties": {
+            "code": {
+              "enum": [
+                "unknown_runbook",
+                "unknown_step",
+                "endpoint_not_container",
+                "missing_resources",
+                "invalid_input",
+                "idempotency_conflict",
+                "upstream_unavailable",
+                "invalid_output"
+              ]
+            },
+            "message": { "type": "string", "maxLength": 2000 },
+            "missingResources": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "For missing_resources: the Lap 0 resources absent from project_payload phase 0, e.g. container:pingora-aios-gateway."
+            }
+          }
+        }
+      }
+    }
+  }
+}
