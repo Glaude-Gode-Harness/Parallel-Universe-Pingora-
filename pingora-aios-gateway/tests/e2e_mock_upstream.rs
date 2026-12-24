@@ -238,6 +238,15 @@ fn handle_mock_connection(
     sse_first_seen: &AtomicBool,
     sse_ack_observed: &AtomicBool,
 ) {
+    // The listener is non-blocking so the mock can stop; on Windows an accepted
+    // socket inherits that mode. A non-blocking read then returns WouldBlock
+    // before the request bytes arrive, and closing the connection with no
+    // response makes the gateway correctly report 502. Force the accepted
+    // socket back to blocking before reading the request (on Unix accepted
+    // sockets are already blocking, so this is a no-op there).
+    stream
+        .set_nonblocking(false)
+        .expect("mock accepted socket must be blocking");
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
@@ -247,8 +256,13 @@ fn handle_mock_connection(
     let mut reader = BufReader::new(clone);
 
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-        return;
+    match reader.read_line(&mut request_line) {
+        Ok(0) => return,
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("note: mock request-line read failed: {error}");
+            return;
+        }
     }
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
@@ -258,8 +272,13 @@ fn handle_mock_connection(
     let mut content_length = 0usize;
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            break;
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("note: mock header read failed: {error}");
+                break;
+            }
         }
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
@@ -275,8 +294,11 @@ fn handle_mock_connection(
         }
     }
     let mut body = vec![0u8; content_length];
-    if content_length > 0 && reader.read_exact(&mut body).is_err() {
-        return;
+    if content_length > 0 {
+        if let Err(error) = reader.read_exact(&mut body) {
+            eprintln!("note: mock body read failed: {error}");
+            return;
+        }
     }
     let body = String::from_utf8_lossy(&body).into_owned();
 
