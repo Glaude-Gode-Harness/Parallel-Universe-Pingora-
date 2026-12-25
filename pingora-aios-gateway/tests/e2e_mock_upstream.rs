@@ -18,6 +18,23 @@
 //! - Only `/v1/responses`, `/v1/files` and `/v1/vector_stores` prefixes are
 //!   carried; other paths and a wrong/missing gateway client token are refused
 //!   before the upstream is contacted.
+//! - Path traversal is refused (owner review, 2026-12-24): raw `.`/`..`
+//!   segments, encoded dot segments (`%2e%2e`), encoded separators (`..%2f`,
+//!   `%2f`), double-encoded forms, backslashes, control characters and `//`
+//!   never pass the allowlist, and allowed prefixes with query strings still
+//!   work.
+//! - Hop-by-hop request fields (`Connection`, `Keep-Alive`, `Proxy-Connection`,
+//!   `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`,
+//!   `Transfer-Encoding`, `Upgrade`) and any field nominated by `Connection`
+//!   never reach the upstream; a buffered body is framed with Content-Length and
+//!   a chunked caller body is forwarded intact without the caller's framing
+//!   headers.
+//! - A request body over `AIOS_GATEWAY_MAX_BODY_BYTES` (default 16 MiB) gets a
+//!   413 before the upstream is contacted (Content-Length declared, actual
+//!   Content-Length or chunked); `AIOS_GATEWAY_MAX_BODY_BYTES=0` disables the cap
+//!   (unlimited, streamed) and logs that explicitly.
+//! - Unrecognized `OPENAI_TLS` / `AIOS_GATEWAY_MAX_BODY_BYTES` values warn and
+//!   fall back to the documented default without echoing the raw value.
 //! - The caller's `Authorization`, `Cookie`, `Proxy-Authorization` and
 //!   `x-aios-gateway-token` never reach the upstream; the configured
 //!   `OPENAI_API_KEY` is substituted as `Authorization: Bearer ...`.
@@ -82,7 +99,9 @@ fn closed_port(excluded: &[u16]) -> u16 {
 static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
-    TEST_SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    TEST_SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 // ---------------------------------------------------------------------------
@@ -113,7 +132,8 @@ impl CapturedRequest {
     }
 }
 
-const MOCK_JSON: &str = "{\"id\":\"resp_mock_1\",\"object\":\"response\",\"output_text\":\"mock-ok\"}\n";
+const MOCK_JSON: &str =
+    "{\"id\":\"resp_mock_1\",\"object\":\"response\",\"output_text\":\"mock-ok\"}\n";
 const MOCK_FILE_JSON: &str =
     "{\"id\":\"file_mock_123\",\"object\":\"file\",\"content\":\"mock-file-content\"}\n";
 const MOCK_ERROR_JSON: &str =
@@ -205,7 +225,10 @@ impl MockUpstream {
     }
 
     fn accept_errors(&self) -> Vec<String> {
-        self.accept_errors.lock().expect("accept errors lock").clone()
+        self.accept_errors
+            .lock()
+            .expect("accept errors lock")
+            .clone()
     }
 }
 
@@ -270,6 +293,7 @@ fn handle_mock_connection(
 
     let mut headers = Vec::new();
     let mut content_length = 0usize;
+    let mut chunked = false;
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
@@ -289,18 +313,33 @@ fn handle_mock_connection(
             let value = value.trim().to_string();
             if name == "content-length" {
                 content_length = value.parse().unwrap_or(0);
+            } else if name == "transfer-encoding" {
+                chunked = value.to_ascii_lowercase().contains("chunked");
             }
             headers.push((name, value));
         }
     }
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        if let Err(error) = reader.read_exact(&mut body) {
-            eprintln!("note: mock body read failed: {error}");
-            return;
+    // The gateway forwards buffered bodies with Content-Length; with the body cap
+    // disabled (streaming) it may re-frame a body as chunked. Support both so the
+    // hop-by-hop and body-cap tests can inspect the exact bytes that arrived.
+    let body = if chunked {
+        match read_chunked(&mut reader, |_| {}) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(error) => {
+                eprintln!("note: mock chunked body read failed: {error}");
+                return;
+            }
         }
-    }
-    let body = String::from_utf8_lossy(&body).into_owned();
+    } else {
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 {
+            if let Err(error) = reader.read_exact(&mut body) {
+                eprintln!("note: mock body read failed: {error}");
+                return;
+            }
+        }
+        String::from_utf8_lossy(&body).into_owned()
+    };
 
     captured
         .lock()
@@ -406,9 +445,7 @@ fn open_request(
     Ok((status, response_headers, reader))
 }
 
-fn read_head(
-    reader: &mut BufReader<TcpStream>,
-) -> std::io::Result<(u16, Vec<(String, String)>)> {
+fn read_head(reader: &mut BufReader<TcpStream>) -> std::io::Result<(u16, Vec<(String, String)>)> {
     let mut status_line = String::new();
     if reader.read_line(&mut status_line)? == 0 {
         return Err(std::io::Error::new(
@@ -533,6 +570,30 @@ fn http_request(
     })
 }
 
+/// Send an exact raw HTTP/1.1 request and read the response. Used where the
+/// request needs control over the raw request-target, hop-by-hop headers,
+/// `Transfer-Encoding: chunked`, or headers with no body (declared-length
+/// fast-fail of the body cap).
+fn raw_request(
+    addr: SocketAddr,
+    request: &[u8],
+    timeout: Duration,
+) -> std::io::Result<HttpResponse> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    stream.write_all(request)?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let (status, response_headers) = read_head(&mut reader)?;
+    let body = read_body(&mut reader, &response_headers)?;
+    Ok(HttpResponse {
+        status,
+        headers: response_headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    })
+}
+
 /// Sends a streaming request and decodes the SSE events as chunks arrive. Sets
 /// `first_seen` the moment the first `data:` event is decoded.
 fn sse_request(
@@ -542,8 +603,14 @@ fn sse_request(
     body: &str,
     first_seen: &AtomicBool,
 ) -> std::io::Result<(HttpResponse, Vec<String>)> {
-    let (status, response_headers, mut reader) =
-        open_request(addr, "POST", path, headers, Some(body), Duration::from_secs(15))?;
+    let (status, response_headers, mut reader) = open_request(
+        addr,
+        "POST",
+        path,
+        headers,
+        Some(body),
+        Duration::from_secs(15),
+    )?;
     let mut events: Vec<String> = Vec::new();
     let mut pending = String::new();
     let mut body_text = String::new();
@@ -594,8 +661,15 @@ struct GatewayProcess {
 
 impl GatewayProcess {
     fn start(upstream: SocketAddr, listen_port: u16) -> Self {
+        Self::start_with_env(upstream, listen_port, &[])
+    }
+
+    /// Like `start`, with extra/overriding environment variables (e.g. the body
+    /// cap or an intentionally unrecognized value for the warning tests).
+    fn start_with_env(upstream: SocketAddr, listen_port: u16, extra_env: &[(&str, &str)]) -> Self {
         let exe = env!("CARGO_BIN_EXE_pingora-aios-gateway");
-        let child = Command::new(exe)
+        let mut command = Command::new(exe);
+        command
             .env("AIOS_GATEWAY_LISTEN", format!("127.0.0.1:{listen_port}"))
             .env("OPENAI_UPSTREAM", upstream.to_string())
             .env("OPENAI_TLS", "false")
@@ -605,9 +679,11 @@ impl GatewayProcess {
             .env("RUST_LOG", "info")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn pingora-aios-gateway binary");
+            .stderr(Stdio::piped());
+        for (name, value) in extra_env {
+            command.env(name, value);
+        }
+        let child = command.spawn().expect("spawn pingora-aios-gateway binary");
         let addr: SocketAddr = format!("127.0.0.1:{listen_port}")
             .parse()
             .expect("gateway addr");
@@ -804,11 +880,7 @@ fn health_allowlist_and_token_gate_never_reach_upstream() {
     .expect("empty token");
     assert_eq!(empty.status, 401, "empty token must be 401");
 
-    assert_eq!(
-        mock.count(),
-        0,
-        "no refused request may reach the upstream"
-    );
+    assert_eq!(mock.count(), 0, "no refused request may reach the upstream");
 
     let logs = gateway.stop();
     assert!(
@@ -824,6 +896,494 @@ fn health_allowlist_and_token_gate_never_reach_upstream() {
         "expected 404 log line; logs:\n{logs}"
     );
     assert_logs_clean(&logs, &["no-token", "wrong-token", "empty-token"]);
+}
+
+#[test]
+fn path_traversal_is_refused_before_upstream() {
+    let _serial = serial();
+    let mock = MockUpstream::start();
+    let listen = free_port();
+    let gateway = GatewayProcess::start(mock.addr, listen);
+
+    // Raw request targets as they arrive on the wire (not normalised by a client
+    // URL parser): the gateway itself must refuse dot segments, encoded dot
+    // segments, encoded separators and non-clean paths. This is the PR #1
+    // security fix: `/v1/responses/../chat/completions` used to pass the prefix
+    // check and could be normalised to `/v1/chat/completions` upstream.
+    let traversal_paths = [
+        "/v1/responses/../chat/completions",
+        "/v1/responses/../../chat/completions",
+        "/v1/responses/./chat/completions",
+        "/v1/responses/a/../chat/completions",
+        "/v1/responses/..",
+        "/v1/responses/.",
+        "/v1/files/../responses",
+        "/v1/files/file_123/../../chat/completions",
+        "/v1/vector_stores/../files",
+        "/v1/responses/../v1/files/foo",
+        "/v1/responses/%2e%2e/chat/completions",
+        "/v1/responses/%2E%2E/chat/completions",
+        "/v1/responses/..%2fchat/completions",
+        "/v1/responses/%2e%2e%2fchat/completions",
+        "/v1/responses/%2e./chat/completions",
+        "/v1/responses/.%2e/chat/completions",
+        "/v1/responses/%252e%252e/chat/completions",
+        "/v1/responses/%2f",
+        "/v1/responses/chat%2fcompletions",
+        "/v1/responses//chat/completions",
+        "//v1/responses",
+        "../v1/responses",
+    ];
+    for path in traversal_paths {
+        for (method, body) in [
+            ("GET", None),
+            (
+                "POST",
+                Some("{\"model\":\"gpt-mock\",\"input\":\"traversal\"}"),
+            ),
+        ] {
+            let response = http_request(
+                gateway.addr,
+                method,
+                path,
+                &token_header(),
+                body,
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|error| panic!("{method} {path}: {error}"));
+            assert_eq!(
+                response.status, 404,
+                "{method} {path} must be 404 before the upstream; body: {}",
+                response.body
+            );
+            assert!(
+                response.body.contains("not_found"),
+                "{method} {path} body: {}",
+                response.body
+            );
+        }
+    }
+    assert_eq!(
+        mock.count(),
+        0,
+        "no traversal request may reach the upstream"
+    );
+
+    // The allowed prefixes (including subpaths and query strings) still work.
+    for (method, path, body) in [
+        (
+            "POST",
+            "/v1/responses",
+            Some("{\"model\":\"gpt-mock\",\"input\":\"ok\"}"),
+        ),
+        ("GET", "/v1/responses/resp_123?include=output_text", None),
+        ("GET", "/v1/files/file_123/content", None),
+        ("GET", "/v1/vector_stores/vs_123", None),
+    ] {
+        let response = http_request(
+            gateway.addr,
+            method,
+            path,
+            &token_header(),
+            body,
+            Duration::from_secs(10),
+        )
+        .unwrap_or_else(|error| panic!("{method} {path}: {error}"));
+        assert_eq!(
+            response.status, 200,
+            "{method} {path}: status {} body {:?}",
+            response.status, response.body
+        );
+    }
+    assert_eq!(
+        mock.count(),
+        4,
+        "the four allowed requests reach the upstream"
+    );
+    let captured = mock.requests();
+    assert_eq!(captured[0].target, "/v1/responses");
+    assert_eq!(
+        captured[1].target, "/v1/responses/resp_123?include=output_text",
+        "query string preserved for an allowed path"
+    );
+    assert_eq!(captured[2].target, "/v1/files/file_123/content");
+    assert_eq!(captured[3].target, "/v1/vector_stores/vs_123");
+
+    let logs = gateway.stop();
+    assert!(
+        logs.contains("POST /v1/responses/../chat/completions -> 404"),
+        "expected traversal 404 log; logs:\n{logs}"
+    );
+    assert!(
+        logs.contains("POST /v1/responses -> 200"),
+        "expected allowed 200 log; logs:\n{logs}"
+    );
+    assert_logs_clean(&logs, &["traversal"]);
+}
+
+#[test]
+fn hop_by_hop_headers_are_stripped_before_upstream() {
+    let _serial = serial();
+    let mock = MockUpstream::start();
+    let listen = free_port();
+    let gateway = GatewayProcess::start(mock.addr, listen);
+
+    // 1. Content-Length request carrying the standard hop-by-hop fields, a
+    //    Connection-nominated custom field, and an ordinary custom field.
+    let body = "{\"model\":\"gpt-mock\",\"input\":\"hop-test\"}";
+    let hop_request = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: {}\r\nx-aios-gateway-token: {}\r\nConnection: keep-alive, x-hop-custom\r\nKeep-Alive: timeout=5\r\nProxy-Connection: keep-alive\r\nProxy-Authenticate: Basic abc\r\nProxy-Authorization: Basic def\r\nTE: trailers\r\nTrailer: x-trailer\r\nUpgrade: websocket\r\nX-Hop-Custom: hop-secret\r\nX-Keep: kept-value\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        gateway.addr,
+        CLIENT_TOKEN,
+        body.len(),
+        body
+    );
+    let response = raw_request(
+        gateway.addr,
+        hop_request.as_bytes(),
+        Duration::from_secs(10),
+    )
+    .expect("hop-by-hop request");
+    assert_eq!(
+        response.status, 200,
+        "hop-by-hop request status {} body {:?}",
+        response.status, response.body
+    );
+
+    // 2. Chunked request with its own Transfer-Encoding/Trailer. Under the body
+    //    cap the body is buffered, so upstream gets an explicit Content-Length
+    //    and neither the caller's Transfer-Encoding nor Trailer is forwarded.
+    let chunked_body = "{\"model\":\"gpt-mock\",\"input\":\"chunked-body\"}";
+    let (part1, part2) = chunked_body.split_at(chunked_body.len() / 2);
+    let chunked_request = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: {}\r\nx-aios-gateway-token: {}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\nTrailer: x-trailer\r\nContent-Type: application/json\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        gateway.addr,
+        CLIENT_TOKEN,
+        part1.len(),
+        part1,
+        part2.len(),
+        part2
+    );
+    let chunked_response = raw_request(
+        gateway.addr,
+        chunked_request.as_bytes(),
+        Duration::from_secs(10),
+    )
+    .expect("chunked request");
+    assert_eq!(
+        chunked_response.status, 200,
+        "chunked request status {} body {:?}",
+        chunked_response.status, chunked_response.body
+    );
+
+    let logs = gateway.stop();
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2, "both requests reached the upstream");
+
+    let first = &requests[0];
+    assert_eq!(first.method, "POST");
+    assert_eq!(first.target, "/v1/responses");
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "x-hop-custom",
+    ] {
+        assert_eq!(
+            first.header(name),
+            None,
+            "{name} must be stripped before the upstream"
+        );
+    }
+    assert_eq!(
+        first.header("x-keep"),
+        Some("kept-value"),
+        "ordinary caller headers are preserved"
+    );
+    assert!(
+        first
+            .header("content-type")
+            .is_some_and(|value| value.starts_with("application/json")),
+        "content-type preserved"
+    );
+    assert_eq!(
+        first.header("authorization"),
+        Some(format!("Bearer {DUMMY_API_KEY}").as_str()),
+        "configured key replaces caller credentials"
+    );
+    assert_eq!(first.header("host"), Some(OPENAI_HOST));
+    assert_eq!(first.body, body, "body forwarded byte-for-byte");
+
+    let second = &requests[1];
+    assert_eq!(second.method, "POST");
+    assert_eq!(second.target, "/v1/responses");
+    assert_eq!(second.body, chunked_body, "chunked body forwarded intact");
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        assert_eq!(
+            second.header(name),
+            None,
+            "{name} must not be forwarded from the chunked caller"
+        );
+    }
+    assert_eq!(
+        second.header("content-length"),
+        Some(chunked_body.len().to_string().as_str()),
+        "buffered body is framed with an explicit Content-Length upstream"
+    );
+    assert_eq!(
+        second.header("authorization"),
+        Some(format!("Bearer {DUMMY_API_KEY}").as_str())
+    );
+    assert_eq!(second.header("host"), Some(OPENAI_HOST));
+
+    assert!(
+        logs.contains("POST /v1/responses -> 200"),
+        "expected 200 log; logs:\n{logs}"
+    );
+    assert_logs_clean(&logs, &["hop-secret", "chunked-body", "hop-test"]);
+}
+
+#[test]
+fn request_body_cap_returns_413_before_upstream_and_zero_disables_the_cap() {
+    let _serial = serial();
+    let mock = MockUpstream::start();
+    let cap_listen = free_port();
+    let cap_gateway = GatewayProcess::start_with_env(
+        mock.addr,
+        cap_listen,
+        &[("AIOS_GATEWAY_MAX_BODY_BYTES", "64")],
+    );
+
+    let prefix = "{\"input\":\"";
+    let suffix = "\"}";
+    let ok_body = format!(
+        "{}{}{}",
+        prefix,
+        "a".repeat(64 - prefix.len() - suffix.len()),
+        suffix
+    );
+    assert_eq!(ok_body.len(), 64);
+    let too_big = format!("{}{}{}", prefix, "b".repeat(64), suffix);
+    assert!(too_big.len() > 64);
+
+    // A body exactly at the cap is accepted and reaches the upstream intact.
+    let ok_response = http_request(
+        cap_gateway.addr,
+        "POST",
+        "/v1/responses",
+        &token_header(),
+        Some(&ok_body),
+        Duration::from_secs(10),
+    )
+    .expect("at-cap body");
+    assert_eq!(
+        ok_response.status, 200,
+        "at-cap body: status {} body {:?}",
+        ok_response.status, ok_response.body
+    );
+    assert_eq!(mock.count(), 1);
+
+    // One byte over the cap: 413, and the upstream is never contacted.
+    let big_response = http_request(
+        cap_gateway.addr,
+        "POST",
+        "/v1/responses",
+        &token_header(),
+        Some(&too_big),
+        Duration::from_secs(10),
+    )
+    .expect("oversized body");
+    assert_eq!(
+        big_response.status, 413,
+        "oversized body must be 413; body: {}",
+        big_response.body
+    );
+    assert_eq!(mock.count(), 1, "413 must not reach the upstream");
+
+    // A declared Content-Length above the cap fails fast before the body is
+    // read: only headers are sent, the gateway still answers 413.
+    let declared = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: {}\r\nx-aios-gateway-token: {}\r\nContent-Type: application/json\r\nContent-Length: 100000\r\n\r\n",
+        cap_gateway.addr, CLIENT_TOKEN
+    );
+    let declared_response = raw_request(
+        cap_gateway.addr,
+        declared.as_bytes(),
+        Duration::from_secs(10),
+    )
+    .expect("declared oversized Content-Length");
+    assert_eq!(
+        declared_response.status, 413,
+        "declared oversized Content-Length must be 413; body: {}",
+        declared_response.body
+    );
+    assert_eq!(mock.count(), 1);
+
+    // A chunked body above the cap is also refused with 413 and not forwarded.
+    let chunked_big = format!("{}{}{}", prefix, "c".repeat(80), suffix);
+    let chunked_request = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: {}\r\nx-aios-gateway-token: {}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        cap_gateway.addr,
+        CLIENT_TOKEN,
+        chunked_big.len(),
+        chunked_big
+    );
+    let chunked_response = raw_request(
+        cap_gateway.addr,
+        chunked_request.as_bytes(),
+        Duration::from_secs(10),
+    )
+    .expect("chunked oversized body");
+    assert_eq!(
+        chunked_response.status, 413,
+        "chunked oversized body must be 413; body: {}",
+        chunked_response.body
+    );
+    assert_eq!(
+        mock.count(),
+        1,
+        "no oversized body (declared or chunked) may reach the upstream"
+    );
+
+    let forbidden_b = "b".repeat(64);
+    let forbidden_c = "c".repeat(80);
+    let cap_logs = cap_gateway.stop();
+    assert!(
+        cap_logs.contains("POST /v1/responses -> 200"),
+        "expected 200 log; logs:\n{cap_logs}"
+    );
+    assert!(
+        cap_logs.contains("POST /v1/responses -> 413"),
+        "expected 413 log; logs:\n{cap_logs}"
+    );
+    assert_logs_clean(&cap_logs, &[forbidden_b.as_str(), forbidden_c.as_str()]);
+
+    // AIOS_GATEWAY_MAX_BODY_BYTES=0 disables the cap (unlimited, streaming):
+    // a body well over the 64-byte cap and a chunked body are forwarded.
+    let unlimited_listen = free_port_excluding(&[cap_listen]);
+    let unlimited_gateway = GatewayProcess::start_with_env(
+        mock.addr,
+        unlimited_listen,
+        &[("AIOS_GATEWAY_MAX_BODY_BYTES", "0")],
+    );
+    let large_body = format!("{}{}{}", prefix, "d".repeat(1024), suffix);
+    let large_response = http_request(
+        unlimited_gateway.addr,
+        "POST",
+        "/v1/responses",
+        &token_header(),
+        Some(&large_body),
+        Duration::from_secs(10),
+    )
+    .expect("large body with cap disabled");
+    assert_eq!(
+        large_response.status, 200,
+        "cap 0 must allow a large body; status {} body {:?}",
+        large_response.status, large_response.body
+    );
+    let chunked_unlimited = format!(
+        "POST /v1/responses HTTP/1.1\r\nHost: {}\r\nx-aios-gateway-token: {}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        unlimited_gateway.addr,
+        CLIENT_TOKEN,
+        large_body.len(),
+        large_body
+    );
+    let chunked_unlimited_response = raw_request(
+        unlimited_gateway.addr,
+        chunked_unlimited.as_bytes(),
+        Duration::from_secs(10),
+    )
+    .expect("chunked body with cap disabled");
+    assert_eq!(
+        chunked_unlimited_response.status, 200,
+        "cap 0 must forward a chunked body; status {} body {:?}",
+        chunked_unlimited_response.status, chunked_unlimited_response.body
+    );
+
+    let forbidden_d = "d".repeat(1024);
+    let unlimited_logs = unlimited_gateway.stop();
+    assert!(
+        unlimited_logs.contains(
+            "AIOS_GATEWAY_MAX_BODY_BYTES=0: request body size cap disabled (unlimited; bodies are streamed)"
+        ),
+        "expected explicit unlimited warning; logs:\n{unlimited_logs}"
+    );
+    assert_logs_clean(&unlimited_logs, &[forbidden_d.as_str()]);
+
+    let requests = mock.requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "at-cap, large (cap 0) and chunked (cap 0) reach the upstream; 413s do not"
+    );
+    assert_eq!(requests[0].body, ok_body);
+    assert_eq!(requests[1].body, large_body);
+    assert_eq!(requests[2].body, large_body);
+}
+
+#[test]
+fn unrecognized_env_values_warn_and_fall_back_without_echoing_values() {
+    let _serial = serial();
+    let mock = MockUpstream::start();
+    let listen = free_port();
+    // OPENAI_TLS is intentionally not a recognized boolean: env_bool must warn
+    // and use its documented default (true). Only /health is requested, so the
+    // default TLS setting never needs a TLS upstream.
+    let gateway = GatewayProcess::start_with_env(
+        mock.addr,
+        listen,
+        &[
+            ("OPENAI_TLS", "definitely-not-a-bool"),
+            ("AIOS_GATEWAY_MAX_BODY_BYTES", "not-a-number"),
+        ],
+    );
+
+    let health = http_request(
+        gateway.addr,
+        "GET",
+        "/health",
+        &[],
+        None,
+        Duration::from_secs(5),
+    )
+    .expect("GET /health");
+    assert_eq!(health.status, 200);
+    assert_eq!(mock.count(), 0, "/health must not contact the upstream");
+
+    let logs = gateway.stop();
+    assert!(
+        logs.contains("OPENAI_TLS has an unrecognized boolean value; using default true"),
+        "expected env_bool warning; logs:\n{logs}"
+    );
+    assert!(
+        logs.contains(
+            "AIOS_GATEWAY_MAX_BODY_BYTES has an unrecognized byte count; using default 16777216 bytes"
+        ),
+        "expected body-cap default warning; logs:\n{logs}"
+    );
+    assert!(
+        !logs.contains("definitely-not-a-bool"),
+        "raw unrecognized env value must not be echoed; logs:\n{logs}"
+    );
+    assert!(
+        !logs.contains("not-a-number"),
+        "raw unrecognized env value must not be echoed; logs:\n{logs}"
+    );
+    assert_logs_clean(&logs, &[]);
 }
 
 #[test]
@@ -891,7 +1451,10 @@ fn allowed_request_forwards_with_credential_substitution_and_stripping() {
             result.status, result.body
         );
     }
-    assert_eq!(response.body, MOCK_JSON, "upstream JSON body must pass through");
+    assert_eq!(
+        response.body, MOCK_JSON,
+        "upstream JSON body must pass through"
+    );
     assert_eq!(response.header("content-type"), Some("application/json"));
     assert_eq!(response.header("x-mock-upstream"), Some("yes"));
     assert_eq!(file_response.body, MOCK_FILE_JSON);

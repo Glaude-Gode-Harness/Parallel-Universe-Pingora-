@@ -8,7 +8,7 @@
 // Run: node --import ./test/register.mjs ./test/wrapper.test.mjs
 
 import assert from "node:assert/strict";
-import worker, { GatewayContainer, OpenAiOutbound } from "../src/index.js";
+import worker, { GatewayContainer, OpenAiOutbound, allowedPath } from "../src/index.js";
 
 const TOKEN = "test-token-not-a-real-secret-9c2e";
 const API_KEY = "dummy-openai-key-not-a-real-secret-7f3a";
@@ -182,6 +182,20 @@ await test("Worker: disallowed paths are 404 before auth or DO dispatch", async 
     "/v1/vector_storesx",
     "/",
     "/v1/responses/../admin",
+    // Dot-segment / encoded traversal (owner review 2026-12-24). Literal `..`
+    // and `%2e%2e` segments are normalised by the URL parser before allowedPath
+    // sees them; encoded separators and double-encoded forms survive and must
+    // be refused too, never forwarded to the container.
+    "/v1/responses/../chat/completions",
+    "/v1/responses/%2e%2e/chat/completions",
+    "/v1/responses/%2E%2E/chat/completions",
+    "/v1/responses/..%2fchat/completions",
+    "/v1/responses/%2e%2e%2fchat/completions",
+    "/v1/responses/%2E%2E%5cchat/completions",
+    "/v1/responses/%252e%252e/chat/completions",
+    "/v1/responses/..%2f..%2fchat/completions",
+    "/v1/files/../admin",
+    "/v1/vector_stores/../chat/completions",
   ]) {
     const response = await worker.fetch(
       new Request(`https://gateway.example${path}`, {
@@ -196,6 +210,62 @@ await test("Worker: disallowed paths are 404 before auth or DO dispatch", async 
     assert.deepEqual(await response.json(), { error: "not_found" });
   }
   assert.equal(calls.length, 0, "no DO dispatch for disallowed paths");
+});
+
+await test("path policy: literal, dot-segment, encoded and malformed paths follow the clean-path allowlist", async () => {
+  for (const path of [
+    "/health",
+    "/v1/responses",
+    "/v1/responses/",
+    "/v1/responses/resp_123",
+    "/v1/files",
+    "/v1/files/file_123/content",
+    "/v1/vector_stores",
+    "/v1/vector_stores/vs_123/files",
+  ]) {
+    assert.equal(allowedPath(path), true, `${path} should be allowed`);
+  }
+  for (const path of [
+    // `.` / `..` segments, including literal forms a URL parser would normalise.
+    "/v1/responses/../chat/completions",
+    "/v1/responses/../../chat/completions",
+    "/v1/responses/./chat/completions",
+    "/v1/responses/a/../chat/completions",
+    "/v1/responses/..",
+    "/v1/responses/.",
+    "/v1/files/../responses",
+    "/v1/files/file_123/../../chat/completions",
+    "/v1/vector_stores/../files",
+    "/v1/responses/../v1/files/foo",
+    // Percent-encoded dot segments / separators (single and multi-encoded).
+    "/v1/responses/%2e%2e/chat/completions",
+    "/v1/responses/%2E%2E/chat/completions",
+    "/v1/responses/..%2fchat/completions",
+    "/v1/responses/%2e%2e%2fchat/completions",
+    "/v1/responses/%2e./chat/completions",
+    "/v1/responses/.%2e/chat/completions",
+    "/v1/responses/%252e%252e/chat/completions",
+    "/v1/responses/..%5cchat/completions",
+    "/v1/responses/%2f",
+    "/v1/responses/chat%2fcompletions",
+    "/v1/responses/%00",
+    "/v1/responses/%2e%2e%5cchat/completions",
+    // Backslash, control character, duplicate slashes, missing leading slash.
+    "/v1/responses\\..\\chat\\completions",
+    "/v1/responses//chat/completions",
+    "//v1/responses",
+    "v1/responses",
+    "../v1/responses",
+    `/v1/responses/${String.fromCharCode(0)}`,
+    "/v1/responsesx",
+    "/v1/filesx",
+    "/v1/vector_storesx",
+    "/v1/chat/completions",
+    "/v1",
+    "/admin",
+  ]) {
+    assert.equal(allowedPath(path), false, `${path} should be refused`);
+  }
 });
 
 await test("Worker: token and secret configuration are enforced before DO dispatch", async () => {
@@ -296,6 +366,25 @@ await test("DO: path and token are checked before starting the container", async
   );
   assert.equal(response.status, 404);
   assert.deepEqual(await response.json(), { error: "not_found" });
+
+  // Traversal / encoded traversal is refused at the DO before any start or forward.
+  for (const path of [
+    "/v1/responses/../chat/completions",
+    "/v1/responses/..%2fchat/completions",
+    "/v1/responses/%2e%2e/chat/completions",
+    "/v1/responses/%252e%252e/chat/completions",
+    "/v1/files/../admin",
+  ]) {
+    const refused = await gateway.fetch(
+      new Request(`https://gateway.example${path}`, {
+        method: "POST",
+        headers: tokenHeaders,
+        body: "{}",
+      }),
+    );
+    assert.equal(refused.status, 404, `${path} should be 404 at the DO`);
+    assert.deepEqual(await refused.json(), { error: "not_found" });
+  }
 
   response = await gateway.fetch(
     new Request("https://gateway.example/v1/responses", { method: "POST", body: "{}" }),
@@ -448,6 +537,49 @@ await test("DO: a startup failure returns a generic 503, leaks nothing and retri
   assert.equal(state.forwarded.length, 1);
 });
 
+await test("DO: AIOS_GATEWAY_MAX_BODY_BYTES is forwarded to the container env only when configured", async () => {
+  // Configured: the Worker var is passed through to the container start env.
+  let { container, state } = makeContainer();
+  let { ctx } = makeCtx(container);
+  let gateway = new GatewayContainer(ctx, makeEnv({ AIOS_GATEWAY_MAX_BODY_BYTES: " 1048576 " }));
+  let response = await gateway.fetch(
+    new Request("https://gateway.example/v1/responses", {
+      method: "POST",
+      headers: tokenHeaders,
+      body: "{}",
+    }),
+  );
+  assert.equal(response.status, 200);
+  assert.equal(state.startCalls.length, 1);
+  assert.equal(state.startCalls[0].env.AIOS_GATEWAY_MAX_BODY_BYTES, "1048576");
+  assert.deepEqual(Object.keys(state.startCalls[0].env).sort(), [
+    "AIOS_GATEWAY_CLIENT_TOKEN",
+    "AIOS_GATEWAY_MAX_BODY_BYTES",
+    "OPENAI_API_KEY",
+    "SSL_CERT_FILE",
+  ]);
+
+  // Absent/blank: the container uses its own 16 MiB default and sees no extra key.
+  for (const value of [undefined, null, "", "   "]) {
+    ({ container, state } = makeContainer());
+    ({ ctx } = makeCtx(container));
+    gateway = new GatewayContainer(ctx, makeEnv({ AIOS_GATEWAY_MAX_BODY_BYTES: value }));
+    response = await gateway.fetch(
+      new Request("https://gateway.example/v1/responses", {
+        method: "POST",
+        headers: tokenHeaders,
+        body: "{}",
+      }),
+    );
+    assert.equal(response.status, 200);
+    assert.deepEqual(Object.keys(state.startCalls[0].env).sort(), [
+      "AIOS_GATEWAY_CLIENT_TOKEN",
+      "OPENAI_API_KEY",
+      "SSL_CERT_FILE",
+    ]);
+  }
+});
+
 await test("DO: restarted Durable Object restores inactivity timeout and re-registers outbound before forwarding", async () => {
   const { container, state } = makeContainer({ running: true });
   const { ctx, state: ctxState } = makeCtx(container);
@@ -489,19 +621,37 @@ await test("OpenAiOutbound: only api.openai.com on HTTPS/443 is forwarded", asyn
     );
     assert.equal(response.status, 200);
     assert.equal(await response.text(), "upstream-response");
-    assert.deepEqual(seen, ["https://api.openai.com/v1/responses"]);
+
+    // An allowed prefix on the allowed host is forwarded too.
+    response = await handler.fetch(
+      new Request("https://api.openai.com/v1/files/file_123/content", { method: "GET" }),
+    );
+    assert.equal(response.status, 200);
+    assert.deepEqual(seen, [
+      "https://api.openai.com/v1/responses",
+      "https://api.openai.com/v1/files/file_123/content",
+    ]);
 
     for (const url of [
       "https://evil.example/v1/responses",
       "https://api.openai.com.evil.example/v1/responses",
       "http://api.openai.com/v1/responses",
       "https://api.openai.com:8443/v1/responses",
+      // Defence in depth: even api.openai.com is refused for a non-allowed
+      // path, a dot-segment path, or an encoded-separator traversal.
+      "https://api.openai.com/v1/chat/completions",
+      "https://api.openai.com/health",
+      "https://api.openai.com/admin",
+      "https://api.openai.com/v1/responses/../chat/completions",
+      "https://api.openai.com/v1/responses/..%2fchat/completions",
+      "https://api.openai.com/v1/responses/%2e%2e%2fchat/completions",
+      "https://api.openai.com/v1/files/../admin",
     ]) {
       response = await handler.fetch(new Request(url, { method: "POST", body: "{}" }));
       assert.equal(response.status, 403, `${url} must be refused`);
       assert.equal(await response.text(), "Forbidden");
     }
-    assert.equal(seen.length, 1, "refused targets never reach fetch");
+    assert.equal(seen.length, 2, "refused targets never reach fetch");
   } finally {
     globalThis.fetch = originalFetch;
   }

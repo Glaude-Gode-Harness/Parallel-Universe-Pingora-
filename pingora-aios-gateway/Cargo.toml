@@ -18,7 +18,9 @@ env_logger = "0.11"
 log = { workspace = true }
 pingora-core = { path = "../pingora-core", default-features = false }
 pingora-http = { path = "../pingora-http" }
-pingora-proxy = { path = "../pingora-proxy", default-features = false }
+# `early_body_buffer` lets the gateway buffer the request body before any
+# upstream connection and answer 413 for bodies over AIOS_GATEWAY_MAX_BODY_BYTES.
+pingora-proxy = { path = "../pingora-proxy", default-features = false, features = ["early_body_buffer"] }
 
 [lints]
 workspace = true

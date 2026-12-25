@@ -20,9 +20,33 @@ const json = (status, body) =>
     headers: { "Cache-Control": "no-store" },
   });
 
-const allowedPath = (path) =>
-  path === "/health" ||
+// Path policy shared with the Rust gateway's `allowed_path` (owner review,
+// 2026-12-24). A path is allowed only if it is a literal, clean path under one
+// of the allowed prefixes: no `.`/`..` segment, no percent-encoding (including
+// `%2e%2e`, `..%2f`, `%2f` and double-encoded chains), no backslash, no control
+// character and no empty interior segment (`//`). This stops
+// `/v1/responses/../chat/completions` and encoded variants from passing the
+// prefix check and then being normalised into a different OpenAI route by a URL
+// parser or upstream decoder. Query strings are not part of `url.pathname`.
+const isCleanPath = (path) => {
+  if (typeof path !== "string" || !path.startsWith("/")) return false;
+  if (path.includes("//") || path.includes("\\") || path.includes("%")) return false;
+  for (let index = 0; index < path.length; index += 1) {
+    const code = path.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) return false;
+  }
+  return !path.split("/").some((segment) => segment === "." || segment === "..");
+};
+
+const allowedUpstreamPath = (path) =>
+  isCleanPath(path) &&
   ALLOWED_PREFIXES.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
+
+// Exported for the local logic test (literal dot segments cannot reach a
+// WHATWG `URL.pathname` un-normalised, so the raw-path policy is also tested
+// directly).
+export const allowedPath = (path) =>
+  path === "/health" || allowedUpstreamPath(path);
 
 const constantTimeEqual = (left, right) => {
   const a = new TextEncoder().encode(left);
@@ -50,7 +74,10 @@ export class OpenAiOutbound extends WorkerEntrypoint {
     if (
       url.protocol !== "https:" ||
       url.hostname !== ALLOWED_OPENAI_HOST ||
-      (url.port !== "" && url.port !== "443")
+      (url.port !== "" && url.port !== "443") ||
+      // Defence in depth: even on the allowed host, only a clean allowed path
+      // may leave the container (never /v1/chat/completions or a traversal).
+      !allowedUpstreamPath(url.pathname)
     ) {
       return new Response("Forbidden", { status: 403 });
     }
@@ -124,15 +151,26 @@ export class GatewayContainer extends DurableObject {
       const apiKey = this.env.OPENAI_API_KEY;
       const clientToken = this.env.AIOS_GATEWAY_CLIENT_TOKEN;
       if (!apiKey || !clientToken) throw new Error("Gateway secrets are not configured");
+      const env = {
+        OPENAI_API_KEY: apiKey,
+        AIOS_GATEWAY_CLIENT_TOKEN: clientToken,
+        SSL_CERT_FILE: OUTBOUND_CA_FILE,
+      };
+      // Optional container tuning: pass the body cap through when the Worker var
+      // is configured. The container defaults to 16 MiB when it is absent.
+      const maxBodyBytes = this.env.AIOS_GATEWAY_MAX_BODY_BYTES;
+      if (
+        maxBodyBytes !== undefined &&
+        maxBodyBytes !== null &&
+        String(maxBodyBytes).trim() !== ""
+      ) {
+        env.AIOS_GATEWAY_MAX_BODY_BYTES = String(maxBodyBytes).trim();
+      }
       container.start({
         image: container.images.gateway,
         instance: "lite",
         enableInternet: false,
-        env: {
-          OPENAI_API_KEY: apiKey,
-          AIOS_GATEWAY_CLIENT_TOKEN: clientToken,
-          SSL_CERT_FILE: OUTBOUND_CA_FILE,
-        },
+        env,
       });
     }
 
