@@ -30,6 +30,7 @@ members = [
     "pingora-foundations",
     "pingora-test-utils",
     "tinyufo",
+    "pingora-aios-gateway",
 ]
 
 [workspace.dependencies]

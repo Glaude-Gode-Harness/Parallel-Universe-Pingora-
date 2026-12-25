@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "aios/contracts/container-invoke.input.schema.json",
+  "title": "container_invoke request (MCP tool arguments)",
+  "description": "Thin structured boundary for invoking the Pingora AI OS gateway container from an existing runbook step through the existing MCP server that serves runbook_*, payload_* and planning_*. Structure and gate validation stay at the MCP boundary; the container is the network plane. No raw /v1/responses fields are accepted here.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["runbookId", "stepKey", "callId", "input"],
+  "properties": {
+    "runbookId": {
+      "type": "string",
+      "pattern": "^rb/[a-z0-9][a-z0-9-]*$",
+      "description": "Existing runbooks.id, e.g. rb/research-lap."
+    },
+    "stepKey": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,31}$",
+      "description": "Existing runbook_steps.key of the step making the model call, e.g. G3 or G4."
+    },
+    "callId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$",
+      "description": "Caller-generated idempotency key, unique per step call. Same callId with the same input digest replays the recorded result; same callId with a different digest is rejected with idempotency_conflict."
+    },
+    "payloadId": {
+      "type": "string",
+      "pattern": "^ply_[A-Za-z0-9-]+$",
+      "description": "Existing project_payload id (the Lap 0 record) used for the missing_resources check. Optional when taskId resolves to the payload."
+    },
+    "taskId": {
+      "type": "string",
+      "pattern": "^T-[0-9]+$",
+      "description": "Board task resolved to its latest project_payload when payloadId is omitted."
+    },
+    "input": {
+      "type": "object",
+      "description": "Structured input object for this call (not a bare prompt string). Its shape is the step's input contract; the tool rejects non-objects and unknown top-level fields. The OpenAI Responses request is composed by the MCP handler, not by the caller.",
+      "additionalProperties": true
+    },
+    "instruction": {
+      "type": "string",
+      "maxLength": 2000,
+      "description": "Optional bounded task instruction for the model call; not the contract and never a substitute for input."
+    },
+    "model": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+      "description": "Optional model id. Must be on the MCP server's allowlist; the OpenAI key and organization remain the owner's single-tenant key."
+    },
+    "capabilities": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_]{0,63}$"
+      },
+      "description": "Optional requested capabilities/tools. Must be a subset of the step's existing runbook_steps.plugin grant and the endpoint's declared tools; extras are rejected with invalid_input."
+    },
+    "maxOutputTokens": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100000,
+      "description": "Optional upper bound for the model output."
+    }
+  }
+}
